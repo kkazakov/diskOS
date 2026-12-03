@@ -83,6 +83,12 @@ typedef struct {
 } mdb_plan_t;
 int  mdb_album_keys(mdb_album_key_t *keys, int *counts, int *rep_ids, int cap);   /* all keyed albums, by name */
 int  mdb_album_key_song_ids(const mdb_album_key_t *k, int *ids, int cap);         /* the album's songs, player album order */
+/* Album favourites: diskOS-owned (DISKOS_ALBUM_FAV), keyed by (owner, album) exactly like mdb_album_key_t.
+ * A favourite whose album left the library stays stored but is not listed. */
+int  mdb_album_key_by_path(const char *path, mdb_album_key_t *k);  /* the song's album key; 1 found, 0 none, -1 retry */
+int  mdb_album_fav_get(const mdb_album_key_t *k);                   /* 1 favourited, 0 not, -1 read failure */
+int  mdb_album_fav_set(const mdb_album_key_t *k, int on);           /* 1 written, -1 failure */
+int  mdb_album_fav_list(mdb_album_key_t *keys, int *counts, int cap);/* favourite albums still in the library, by name; returns the FULL count (rows written up to cap) */
 int  mdb_album_plan(const mdb_album_key_t *k, mdb_plan_t *plan);                  /* 1 = plan built (caller frees) */
 int  mdb_artist_plan(const char *key, mdb_plan_t *plan);                           /* Album-Artist view key, or empty key in either mode; 1 = built */
 /* Scoped albums (Artist -> Albums -> Songs, Genre -> Albums -> Songs): kind = MDB_SCOPE_*, key = an Artists-view key

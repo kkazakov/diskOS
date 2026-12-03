@@ -15,11 +15,23 @@ config_test: ../config.c config_test.c ../config.h
 playstate_test: ../playstate.c playstate_test.c ../playstate.h
 	$(CC) $(CFLAGS) -I.. ../playstate.c playstate_test.c -o $@
 
+# Album favourites: the real musicdb API against a throwaway song.db. DB_PATH is overridden so the
+# test never touches the device path; --gc-sections drops the unused UI-only database functions.
+AFDB := $(TDIR)/album_fav.db
+album_fav_test: ../musicdb.c ../sqlite3.c album_fav_test.c ../musicdb.h
+	$(CC) $(CFLAGS) -Wno-format-truncation -ffunction-sections -fdata-sections \
+	  -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DEFAULT_MEMSTATUS=0 \
+	  -DSQLITE_DQS=0 -DSQLITE_OMIT_DEPRECATED \
+	  -DDB_PATH='"$(AFDB)"' -DTEST_DB_PATH='"$(AFDB)"' -I.. \
+	  ../musicdb.c ../sqlite3.c album_fav_test.c -o $@ -Wl,--gc-sections -lm -lpthread
+
 .PHONY: run clean
-run: config_test playstate_test
+run: config_test playstate_test album_fav_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
+	@echo "--- album favourites ---"
+	./album_fav_test
 
 clean:
-	rm -f config_test playstate_test
+	rm -f config_test playstate_test album_fav_test

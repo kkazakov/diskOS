@@ -20,7 +20,9 @@
 #include <errno.h>
 #include <fcntl.h>
 
+#ifndef DB_PATH
 #define DB_PATH "/usr/data/fiio/db/song.db"
+#endif
 
 /* The whole library is held in a dynamically-sized array (no fixed cap): sized to
  * the actual SONG count at load. Reloads publish a complete replacement before
@@ -120,6 +122,13 @@ static sqlite3 *db(void){
             rc=sqlite3_exec(tmp, "CREATE TABLE IF NOT EXISTS DISKOS_META(K TEXT PRIMARY KEY, V INTEGER NOT NULL);", 0, 0, 0);
             busy |= rc==SQLITE_BUSY || rc==SQLITE_LOCKED;
             rc=sqlite3_exec(tmp, "CREATE TABLE IF NOT EXISTS DISKOS_PL_EXPORT(PID INTEGER PRIMARY KEY, UID INTEGER NOT NULL);", 0, 0, 0);
+            busy |= rc==SQLITE_BUSY || rc==SQLITE_LOCKED;
+            /* diskOS-owned album favourites (separate table -> no SONG schema change, survives rescans,
+             * ignored by the stock player). Keyed by the same (owner, album) identity as mdb_album_key_t:
+             * owner = COALESCE(ALBUM_ARTIST,ARTIST), owner_null covers both NULL. */
+            rc=sqlite3_exec(tmp, "CREATE TABLE IF NOT EXISTS DISKOS_ALBUM_FAV(OWNER TEXT NOT NULL, ALBUM TEXT NOT NULL, "
+                              "OWNER_NULL INTEGER NOT NULL DEFAULT 0, ADDED INTEGER NOT NULL DEFAULT 0, "
+                              "PRIMARY KEY(OWNER_NULL, OWNER, ALBUM));", 0, 0, 0);
             busy |= rc==SQLITE_BUSY || rc==SQLITE_LOCKED;
             if(busy) sqlite3_close(tmp);   /* retry schema setup after the lock clears */
             else g_db = tmp;
@@ -881,6 +890,84 @@ static int ids_ordered(const char *where, const char *p1, int p1null, const char
 int mdb_album_key_song_ids(const mdb_album_key_t *k, int *ids, int cap){
     if(!k || !k->album[0]) return -1;
     return ids_ordered(MDB_KEY_WHERE, k->owner, k->owner_null, k->album, 1, ids, cap);
+}
+/* ---- Album favourites (diskOS DISKOS_ALBUM_FAV) ------------------------------------------------ */
+int mdb_album_key_by_path(const char *path, mdb_album_key_t *k){
+    if(!k) return 0;
+    memset(k, 0, sizeof *k);
+    if(!path || !path[0]) return 0;
+    sqlite3 *d = db(); if(!d) return -1;
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(d, "SELECT COALESCE(ALBUM_ARTIST,ARTIST),ALBUM,"
+                             "(ALBUM_ARTIST IS NULL AND ARTIST IS NULL) FROM SONG "
+                             "WHERE PATH=?1 AND ALBUM IS NOT NULL AND ALBUM<>'' LIMIT 1;",
+                          -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text(st, 1, path, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st), found = 0;
+    if(rc == SQLITE_ROW){
+        const char *owner = colt(st, 0), *album = colt(st, 1);
+        k->owner_null = sqlite3_column_type(st, 0) == SQLITE_NULL;
+        /* the same bound as mdb_album_keys: an over-long key cannot be addressed again */
+        if(strlen(owner) < MDB_STR && strlen(album) < MDB_STR){
+            snprintf(k->owner, MDB_STR, "%s", owner);
+            snprintf(k->album, MDB_STR, "%s", album);
+            found = 1;
+        }
+    }
+    sqlite3_finalize(st);
+    if(rc == SQLITE_ROW) return found;
+    return rc == SQLITE_DONE ? 0 : -1;
+}
+int mdb_album_fav_get(const mdb_album_key_t *k){
+    if(!k || !k->album[0]) return 0;
+    sqlite3 *d = db(); if(!d) return -1;
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(d, "SELECT 1 FROM DISKOS_ALBUM_FAV WHERE OWNER_NULL=?1 AND OWNER=?2 AND ALBUM=?3;",
+                          -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int  (st, 1, k->owner_null ? 1 : 0);
+    sqlite3_bind_text (st, 2, k->owner, -1, SQLITE_STATIC);
+    sqlite3_bind_text (st, 3, k->album, -1, SQLITE_STATIC);
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_ROW ? 1 : rc == SQLITE_DONE ? 0 : -1;
+}
+int mdb_album_fav_set(const mdb_album_key_t *k, int on){
+    if(!k || !k->album[0]) return -1;
+    sqlite3 *d = db(); if(!d) return -1;
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(d, on
+        ? "INSERT OR REPLACE INTO DISKOS_ALBUM_FAV(OWNER,ALBUM,OWNER_NULL,ADDED) VALUES(?1,?2,?3,?4);"
+        : "DELETE FROM DISKOS_ALBUM_FAV WHERE OWNER_NULL=?3 AND OWNER=?1 AND ALBUM=?2;",
+        -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_text (st, 1, k->owner, -1, SQLITE_STATIC);
+    sqlite3_bind_text (st, 2, k->album, -1, SQLITE_STATIC);
+    sqlite3_bind_int  (st, 3, k->owner_null ? 1 : 0);
+    if(on) sqlite3_bind_int64(st, 4, (sqlite3_int64)time(NULL));
+    int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? 1 : -1;
+}
+int mdb_album_fav_list(mdb_album_key_t *keys, int *counts, int cap){
+    sqlite3 *d = db(); if(!d) return -1;
+    sqlite3_stmt *st;
+    if(sqlite3_prepare_v2(d, "SELECT OWNER,ALBUM,OWNER_NULL FROM DISKOS_ALBUM_FAV "
+                             "ORDER BY ALBUM COLLATE NOCASE, ALBUM, OWNER COLLATE NOCASE, OWNER;",
+                          -1, &st, NULL) != SQLITE_OK) return -1;
+    int n = 0, rc;
+    while((rc = sqlite3_step(st)) == SQLITE_ROW){
+        const char *owner = colt(st, 0), *album = colt(st, 1);
+        mdb_album_key_t k; memset(&k, 0, sizeof k);
+        k.owner_null = sqlite3_column_int(st, 2) != 0;
+        snprintf(k.owner, MDB_STR, "%s", owner);
+        snprintf(k.album, MDB_STR, "%s", album);
+        int first = 0;
+        int cnt = k.album[0] ? mdb_album_key_song_ids(&k, &first, 1) : 0;   /* the album must still be in the library */
+        if(cnt <= 0) continue;
+        if(keys && n < cap){ keys[n] = k; if(counts) counts[n] = cnt; }
+        n++;
+    }
+    sqlite3_finalize(st);
+    return rc == SQLITE_DONE ? n : -1;
 }
 /* The SONG.IDs of one stock list, in the order the player queues them (Cast selection source; read-only, no reserved slot).
  * Types 1 (all), 2 (artist), 3 (album), 10 (genre) use play_list_clause - the clause mdb_play_pos ranks with - and, like it,
