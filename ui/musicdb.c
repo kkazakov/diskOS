@@ -20,7 +20,9 @@
 #include <errno.h>
 #include <fcntl.h>
 
+#ifndef DB_PATH
 #define DB_PATH "/usr/data/fiio/db/song.db"
+#endif
 
 /* The whole library is held in a dynamically-sized array (no fixed cap): sized to
  * the actual SONG count at load. Reloads publish a complete replacement before
@@ -53,6 +55,21 @@ static char *g_calb_bucket;
 static int *g_calb_rep;   /* per album: SONG.ID of its first song in library order (cover prewarm representative) */
 static char (*g_cgen)[MDB_STR];                      static int *g_cgen_ct;  static int g_cgen_n = -1;   /* genres */
 static int g_artist_mode;      /* 0 = Artists by ARTIST (collaborations split), 1 = by album artist (else artist) */
+static int g_scope_album_order; /* 0 = alpha, 1 = year desc, 2 = year asc (ARTIST drill only) */
+/* First 4-digit year in SONG_PRODUCTION_YEAR ("2005", "2005-03-01" -> 2005); 0 when none. */
+static int mdb_parse_year(const char *s){
+    if(!s) return 0;
+    for(const char *p = s; *p; ){
+        if(*p < '0' || *p > '9'){ p++; continue; }
+        const char *e = p; while(*e >= '0' && *e <= '9') e++;
+        if(e - p == 4){
+            int y = (p[0]-'0')*1000 + (p[1]-'0')*100 + (p[2]-'0')*10 + (p[3]-'0');
+            if(y >= 1000) return y;
+        }
+        p = e;
+    }
+    return 0;
+}
 static void groups_free(void){
     free(g_cart);    g_cart=NULL;    g_cart_n=-1;
     free(g_calb_bucket); g_calb_bucket=NULL;
@@ -452,18 +469,20 @@ static int mdb_read(int compare){
     int has_codes = table_has_col(d, "SONG", "TITLE_CODE") && table_has_col(d, "SONG", "NAME_CODE")
                  && table_has_col(d, "SONG", "ARTIST_CODE") && table_has_col(d, "SONG", "ALBUM_CODE")
                  && table_has_col(d, "SONG", "GENRE_CODE") && table_has_col(d, "SONG", "IS_CUE") && table_has_col(d, "SONG", "IS_ISO");
-    char codes[400], sql[1400];
+    int has_year = table_has_col(d, "SONG", "SONG_PRODUCTION_YEAR");
+    char codes[400], sql[1500];
     if(has_codes)
         snprintf(codes, sizeof codes, "IFNULL(ARTIST_CODE,0),IFNULL(ALBUM_CODE,0),IFNULL(GENRE_CODE,0),IFNULL(%s,0)",
                  has_aa && table_has_col(d, "SONG", "ALBUM_ARTIST_CODE") ? MDB_GROUP_CODE_EXPR : "ARTIST_CODE");
     else snprintf(codes, sizeof codes, "0,0,0,0");
     snprintf(sql, sizeof sql,
         "SELECT IFNULL(TITLE,IFNULL(NAME,'Untitled')),IFNULL(ARTIST,''),IFNULL(ALBUM,''),"
-        "IFNULL(DURATION,0),ID,IFNULL(GENRE,''),%s,IFNULL(TRACK,0),%s,IFNULL(PATH,'') FROM SONG "
+        "IFNULL(DURATION,0),ID,IFNULL(GENRE,''),%s,IFNULL(TRACK,0),%s,IFNULL(PATH,''),%s FROM SONG "
         "WHERE lower(PATH) NOT LIKE '%%.m4b' "   /* audiobooks live in the Books view, not the music lists */
         "ORDER BY %s;",
         has_aa ? "IFNULL(COALESCE(NULLIF(ALBUM_ARTIST,''),ARTIST),'')" : "IFNULL(ARTIST,'')",
         codes,
+        has_year ? "IFNULL(SONG_PRODUCTION_YEAR,'')" : "''",
         has_codes ? MDB_SONG_ORDER : "1 COLLATE NOCASE");
     if(sqlite3_prepare_v2(d, sql, -1, &st, NULL) != SQLITE_OK){ g_load_err = 1; return 0; }
     int rc = SQLITE_DONE;
@@ -488,6 +507,7 @@ static int mdb_read(int compare){
         snprintf(s->genre,  MDB_STR, "%s", colt(st,5));
         snprintf(s->artist_group, MDB_STR, "%s", colt(st,6));   /* NOT trimmed: compared with the player's key as stored */
         s->track  = sqlite3_column_int(st,7);
+        s->year   = mdb_parse_year(has_year ? colt(st,13) : NULL);   /* column 13 exists whenever has_year (else the SQL emits '') */
         s->code_artist = sqlite3_column_int(st,8); s->code_album = sqlite3_column_int(st,9);
         s->code_genre  = sqlite3_column_int(st,10); s->code_group = sqlite3_column_int(st,11);
         trim(s->title); trim(s->artist); trim(s->album); trim(s->genre);   /* album_h keeps the exact (untrimmed, untruncated) identity */
@@ -1183,7 +1203,7 @@ static int mdb_nc_code(const mdb_nc_t *t, int n, const char *name){
     return hit ? hit->code : mdb_code4(name);
 }
 
-typedef struct { const char *al; const char *ar; int idx; int cnt; int first; int code; unsigned h; const char *sort; } mdb_ai_t;   /* an album row: name, its artist, first song index, song count, lowest song index, sort code */
+typedef struct { const char *al; const char *ar; int idx; int cnt; int first; int code; int year; unsigned h; const char *sort; } mdb_ai_t;   /* an album row: name, its artist, first song index, song count, lowest song index, sort code, album year */
 static int mdb_ai_cmp(const void *a, const void *b){
     const mdb_ai_t *x = a, *y = b;                            /* case-insensitive then exact then song index: a total order */
     int c = strcasecmp(x->al, y->al);
@@ -1202,7 +1222,7 @@ int mdb_albums(char names[][MDB_STR], char artists[][MDB_STR], int *counts, int 
         if(!tmp) return 0;                                   /* transient OOM: don't cache, retry later */
         int m = 0;
         for(int i=0;i<g_n;i++) if(g_songs[i].album[0]){
-            tmp[m].al=g_songs[i].album; tmp[m].ar=g_songs[i].artist; tmp[m].idx=i; tmp[m].cnt=1; tmp[m].first=i; tmp[m].code=g_songs[i].code_album; tmp[m].h=g_songs[i].album_h; m++; }
+            tmp[m].al=g_songs[i].album; tmp[m].ar=g_songs[i].artist; tmp[m].idx=i; tmp[m].cnt=1; tmp[m].first=i; tmp[m].code=g_songs[i].code_album; tmp[m].h=g_songs[i].album_h; tmp[m].year=0; m++; }
         qsort(tmp, (size_t)m, sizeof *tmp, mdb_ai_cmp);      /* sort by album, then group exact-equal names (adjacent) */
         /* dedup IN PLACE with NO cap, so a capped caller (e.g. the cover flow) can't truncate the shared
          * album cache and starve the full List view. */
@@ -1291,6 +1311,8 @@ void mdb_set_artist_mode(int album_artist){
     free(g_cart); g_cart = NULL; g_cart_n = -1;              /* the Artists list is rebuilt in the new grouping */
 }
 int mdb_artist_mode(void){ return g_artist_mode; }
+void mdb_set_scope_album_order(int mode){ g_scope_album_order = (mode == 1 || mode == 2) ? mode : 0; }
+int mdb_scope_album_order(void){ return g_scope_album_order; }
 
 static int artist_credited(const char *raw, const char *artist);
 /* Empty view key is missing metadata; raw song keys and the player's grouping stay intact. */
@@ -1607,13 +1629,35 @@ static int mdb_scope_group_cmp(const void *a, const void *b){
     if(!x->sort && !y->sort && !x->code && !y->code) return strcmp(x->al,y->al);
     return mdb_ai_code_cmp(a,b);
 }
-static int mdb_scope_sorted(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap, char *buckets){
+/* Unknown years (0) always sort last; ties fall back to the album name, so the order is total. */
+static int mdb_year_name_cmp(int ay, int by, const char *a, const char *b){
+    int ap = ay > 0, bp = by > 0;
+    if(ap != bp) return ap ? -1 : 1;
+    if(ap){
+        int c = (ay > by) - (ay < by);
+        if(g_scope_album_order == 1) c = -c;      /* 1 = newest first, 2 = oldest first */
+        if(c) return c;
+    }
+    int c = strcasecmp(a, b);
+    return c ? c : strcmp(a, b);
+}
+static int mdb_scope_year_cmp(const void *a, const void *b){
+    const mdb_ai_t *x=a,*y=b;
+    return mdb_year_name_cmp(x->year,y->year,x->al,y->al);
+}
+/* The fallback path's grouped rows (no sort-key table): name/artist, count, album year and A-Z bucket. */
+typedef struct { char al[MDB_STR], ar[MDB_STR]; int cnt, year; char bucket; } scope_grp_t;
+static int scope_grp_year_cmp(const void *a, const void *b){
+    const scope_grp_t *x=a,*y=b;
+    return mdb_year_name_cmp(x->year,y->year,x->al,y->al);
+}
+static int mdb_scope_sorted(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap, char *buckets, int *years){
     mdb_ai_t *rows=calloc((size_t)(g_n ? g_n : 1),sizeof *rows);
     if(!rows) return 0;
     int m=0;
     for(int i=0;i<g_n;i++) if(g_songs[i].album[0] && scope_has(kind,&g_songs[i],key)){
         rows[m].al=g_songs[i].album; rows[m].ar=g_songs[i].artist; rows[m].idx=i;
-        rows[m].cnt=1; rows[m].code=g_songs[i].code_album;
+        rows[m].cnt=1; rows[m].code=g_songs[i].code_album; rows[m].year=g_songs[i].year;
         rows[m].sort=mdb_song_album_sort(g_songs[i].id); m++;
     }
     qsort(rows,(size_t)m,sizeof *rows,mdb_ai_cmp);
@@ -1622,15 +1666,18 @@ static int mdb_scope_sorted(int kind, const char *key, char names[][MDB_STR], ch
         if(n && !strcmp(rows[n-1].al,rows[i].al)){
             rows[n-1].cnt++;
             if(rows[i].code<rows[n-1].code) rows[n-1].code=rows[i].code;
+            if(rows[i].year>0 && (rows[n-1].year==0 || rows[i].year<rows[n-1].year)) rows[n-1].year=rows[i].year;
             rows[n-1].sort=mdb_sort_min(rows[n-1].sort,rows[i].sort);
         } else rows[n++]=rows[i];
     }
-    qsort(rows,(size_t)n,sizeof *rows,mdb_scope_group_cmp);
+    int by_year = kind == MDB_SCOPE_ARTIST && g_scope_album_order != 0;
+    qsort(rows,(size_t)n,sizeof *rows, by_year ? mdb_scope_year_cmp : mdb_scope_group_cmp);
     for(int i=0;names && i<n && i<cap;i++){
         snprintf(names[i],MDB_STR,"%s",rows[i].al);
         if(artists) snprintf(artists[i],MDB_STR,"%s",rows[i].ar);
         if(counts) counts[i]=rows[i].cnt;
         if(buckets) buckets[i]=mdb_bucket(rows[i].sort ? rows[i].sort : rows[i].al);
+        if(years) years[i]=rows[i].year;
     }
     free(rows); return n;
 }
@@ -1640,32 +1687,45 @@ char mdb_scope_album_bucket(int kind, const char *key, const char *album){
         sort=mdb_sort_min(sort,mdb_song_album_sort(g_songs[i].id));
     return mdb_bucket(sort ? sort : album);
 }
-int mdb_scope_albums_buckets(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap, char *buckets){
+int mdb_scope_albums_buckets(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap, char *buckets, int *years){
     if(!key || (!key[0] && kind != MDB_SCOPE_ARTIST)) return 0;
     for(int i=0;i<g_sort_n;i++) if(g_sort_keys[i].kind==2)
-        return mdb_scope_sorted(kind,key,names,artists,counts,cap,buckets);
+        return mdb_scope_sorted(kind,key,names,artists,counts,cap,buckets,years);
     const mdb_song_t **tmp = malloc((size_t)(g_n > 0 ? g_n : 1) * sizeof *tmp);
     if(!tmp) return 0;
     int m = 0;
     for(int i = 0; i < g_n; i++) if(g_songs[i].album[0] && scope_has(kind, &g_songs[i], key)) tmp[m++] = &g_songs[i];
     qsort(tmp, (size_t)m, sizeof *tmp, scope_song_cmp);
+    scope_grp_t *grp = malloc((size_t)(m > 0 ? m : 1) * sizeof *grp);
+    if(!grp){ free(tmp); return 0; }
     int n = 0;
     for(int i = 0; i < m; ){
-        int j = i + 1;
-        while(j < m && !strcmp(tmp[j]->album, tmp[i]->album)) j++;
-        if(names && n < cap){
-            snprintf(names[n], MDB_STR, "%s", tmp[i]->album);
-            if(artists) snprintf(artists[n], MDB_STR, "%s", tmp[i]->artist);
-            if(counts)  counts[n] = j - i;
-            if(buckets) buckets[n]=mdb_bucket(tmp[i]->album);
+        int j = i + 1, y = 0;
+        while(j < m && !strcmp(tmp[j]->album, tmp[i]->album)){
+            if(tmp[j]->year > 0 && (y == 0 || tmp[j]->year < y)) y = tmp[j]->year;
+            j++;
         }
+        if(tmp[i]->year > 0 && (y == 0 || tmp[i]->year < y)) y = tmp[i]->year;
+        snprintf(grp[n].al, MDB_STR, "%s", tmp[i]->album);
+        snprintf(grp[n].ar, MDB_STR, "%s", tmp[i]->artist);
+        grp[n].cnt = j - i; grp[n].year = y; grp[n].bucket = mdb_bucket(tmp[i]->album);
         n++; i = j;
     }
     free(tmp);
+    if(kind == MDB_SCOPE_ARTIST && g_scope_album_order != 0)
+        qsort(grp, (size_t)n, sizeof *grp, scope_grp_year_cmp);
+    for(int i = 0; i < n && names && i < cap; i++){
+        snprintf(names[i], MDB_STR, "%s", grp[i].al);
+        if(artists) snprintf(artists[i], MDB_STR, "%s", grp[i].ar);
+        if(counts)  counts[i] = grp[i].cnt;
+        if(buckets) buckets[i] = grp[i].bucket;
+        if(years)   years[i] = grp[i].year;
+    }
+    free(grp);
     return n;
 }
 int mdb_scope_albums(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap){
-    return mdb_scope_albums_buckets(kind,key,names,artists,counts,cap,NULL);
+    return mdb_scope_albums_buckets(kind, key, names, artists, counts, cap, NULL, NULL);
 }
 /* The songs of one album inside a scope, in the player's album order (disc, track, title code; unknown last). Fills up to
  * cap rows of out and returns the number written (out NULL: the full count). *exact = 1 when the order came from the DB; 0 = the DB order could not be
@@ -1789,6 +1849,7 @@ int mdb_favorites(mdb_song_t *out, int cap, int stock_order){
         s->dur_ms = sqlite3_column_int(st,3);
         s->id     = sqlite3_column_int(st,4);
         s->love_id = sqlite3_column_int(st,5);
+        s->year = 0;
         s->genre[0] = 0;
         trim(s->title); trim(s->artist); trim(s->album);
     }
@@ -1864,6 +1925,7 @@ static int mdb_stats_list(mdb_song_t *out, int cap, int by_recent){
         s->album_h = album_hash(colt(st,2));
         s->dur_ms = sqlite3_column_int(st,3);
         s->id     = sqlite3_column_int(st,4);
+        s->year = 0;
         s->genre[0] = 0;
         trim(s->title); trim(s->artist); trim(s->album);
     }
@@ -3113,7 +3175,7 @@ int mdb_playlist_songs(long pid, mdb_song_t *out, int cap){
     while(n<cap && sqlite3_step(st) == SQLITE_ROW){
         snprintf(out[n].title,  MDB_STR, "%s", colt(st,0));
         snprintf(out[n].artist, MDB_STR, "%s", colt(st,1));
-        out[n].album[0]=0; out[n].album_h=0; out[n].genre[0]=0;
+        out[n].album[0]=0; out[n].album_h=0; out[n].genre[0]=0; out[n].year=0;
         out[n].dur_ms = sqlite3_column_int(st,2); out[n].id = 0;
         trim(out[n].title); trim(out[n].artist);
         n++;

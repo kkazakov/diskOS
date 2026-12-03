@@ -61,6 +61,7 @@ static int  g_count;
 static char (*g_gnames)[MDB_STR]  = NULL;
 static char (*g_gartists)[MDB_STR] = NULL;
 static int  *g_gcounts = NULL;
+static int  *g_gyears = NULL;           /* album years for the open artist/genre album list (0 = unknown) */
 static void lib_alloc_buffers(int songs);
 static void lib_ensure_first_cap(int need);
 static void lib_ensure_group_cap(int need);   /* grow group buffers to an exact count (artist view) */
@@ -379,8 +380,16 @@ static void row_text(int i, const char **top, const char **sub, char *right, siz
     *top = ""; *sub = NULL; right[0] = 0; *kind = KIT_VALUE_COUNT;
     if(g_view==VIEW_GROUP && g_drill_kind!=1 && g_scope_lvl==1){
         if(!i){ *top = tr("All Songs"); snprintf(right, cap, "%d", g_scope_total); }
-        else { *top = g_gnames[i-1]; *sub = g_drill_kind==3 ? g_gartists[i-1] : NULL;
-               snprintf(right, cap, "%d", g_gcounts[i-1]); }
+        else {
+            static char yearbuf[MDB_STR + 16];   /* row_text's result is used at once by the caller */
+            *top = g_gnames[i-1];
+            if(g_drill_kind==2 && cfg_get_int("album_year", 0) && g_gyears && g_gyears[i-1] > 0){
+                snprintf(yearbuf, sizeof yearbuf, "%d - %s", g_gyears[i-1], g_gnames[i-1]);
+                *top = yearbuf;
+            }
+            *sub = g_drill_kind==3 ? g_gartists[i-1] : NULL;
+            snprintf(right, cap, "%d", g_gcounts[i-1]);
+        }
         return;
     }
     if(g_view==VIEW_PLAYLISTS){
@@ -808,15 +817,18 @@ static void library_reload_read(void){
     if(g_view==VIEW_GROUP && g_drill_kind!=1 && g_scope_lvl==1){       /* artist / genre -> its albums */
         lib_ensure_group_cap(mdb_scope_albums(scope_kind(), g_drill, NULL, NULL, NULL, 0) + 1);
         int cap = g_grp_cap < g_first_cap ? g_grp_cap : g_first_cap;
+        int year_order = (g_drill_kind==2 && mdb_scope_album_order()!=0);   /* the Artists drill may order by year */
         int n = mdb_scope_albums_buckets(scope_kind(), g_drill, g_gnames, g_gartists, g_gcounts,
-                                        cap > 0 ? cap - 1 : 0, g_first ? g_first + 1 : NULL);
+                                        cap > 0 ? cap - 1 : 0, year_order ? NULL : (g_first ? g_first + 1 : NULL),
+                                        g_gyears);
         if(n > cap - 1) n = cap - 1;
         if(n <= 0) g_scope_lvl = 0;                                     /* the albums went away (rescan): show the flat list */
         else {
             g_scope_total = (g_drill_kind==3) ? mdb_genre_songs(g_drill, g_buf, g_alloc_n) : mdb_artist_songs(g_drill, g_buf, g_alloc_n);
             g_first[0] = '#';
+            if(year_order) for(int i=0;i<n;i++) g_first[i+1]=0;          /* no letter scrubber over a year order */
             g_count = n + 1; fill_start(n + 1);
-            if(n > 12) az_show(1);
+            if(n > 12 && !year_order) az_show(1);
             return;
         }
     }
@@ -1130,6 +1142,7 @@ static void lhint_timer_cb(lv_timer_t *t){
 /* called from the rim-scroll handler while the Library list is the one scrolling */
 void library_scroll_letter_tick(void){
     if(!g_list || !g_lhint || g_count <= 0) return;
+    if(g_view==VIEW_GROUP && g_drill_kind==2 && g_scope_lvl==1 && mdb_scope_album_order()!=0) return;  /* year order: no letters */
     /* Only the views that actually fill g_first[] (alphabetical lists) get the A-Z scrubber hint.
      * MostPlayed/Recent/History (and Menu/Playlists) never populate g_first, so reading it there
      * showed stale letters from a prior view. Allowlist, so any new view defaults to no hint. */
@@ -1170,6 +1183,9 @@ static void lib_ensure_group_cap(int need){
         int *c = realloc(g_gcounts, (size_t)need * sizeof *c);
         if(!c) return;
         g_gcounts = c;
+        int *y = realloc(g_gyears, (size_t)need * sizeof *y);
+        if(!y) return;
+        g_gyears = y;
         g_grp_cap = need;
     }
     lib_ensure_first_cap(need);

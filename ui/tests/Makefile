@@ -15,11 +15,32 @@ config_test: ../config.c config_test.c ../config.h
 playstate_test: ../playstate.c playstate_test.c ../playstate.h
 	$(CC) $(CFLAGS) -I.. ../playstate.c playstate_test.c -o $@
 
+# Year extraction from every tag container the scanner reads (the test includes scanner.c, so --gc-sections
+# drops the DB/walk half of the scanner and only the tag readers survive).
+year_tags_test: ../scanner.c ../sqlite3.c year_tags_test.c ../scanner.h
+	$(CC) $(CFLAGS) -Wno-format-truncation -ffunction-sections -fdata-sections \
+	  -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DEFAULT_MEMSTATUS=0 \
+	  -DSQLITE_DQS=0 -DSQLITE_OMIT_DEPRECATED -I.. \
+	  ../sqlite3.c year_tags_test.c -o $@ -Wl,--gc-sections -lm
+
+# Artists-drill album ordering: the real musicdb API over a throwaway song.db.
+AODB := $(TDIR)/album_order.db
+album_order_test: ../musicdb.c ../sqlite3.c album_order_test.c ../musicdb.h
+	$(CC) $(CFLAGS) -Wno-format-truncation -ffunction-sections -fdata-sections \
+	  -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_DEFAULT_MEMSTATUS=0 \
+	  -DSQLITE_DQS=0 -DSQLITE_OMIT_DEPRECATED \
+	  -DDB_PATH='"$(AODB)"' -DTEST_DB_PATH='"$(AODB)"' -I.. \
+	  ../musicdb.c ../sqlite3.c album_order_test.c -o $@ -Wl,--gc-sections -lm -lpthread
+
 .PHONY: run clean
-run: config_test playstate_test
+run: config_test playstate_test year_tags_test album_order_test
 	./config_test
 	@echo "--- playstate ---"
 	./playstate_test
+	@echo "--- scanner years ---"
+	./year_tags_test
+	@echo "--- album order ---"
+	./album_order_test
 
 clean:
-	rm -f config_test playstate_test
+	rm -f config_test playstate_test year_tags_test album_order_test
