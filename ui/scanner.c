@@ -259,6 +259,24 @@ static int tag_int(const char *s){
 }
 
 static _Thread_local libsort_tags g_tag_sort;
+/* First 4-digit year inside a tag value ("2005", "2005-03-01", "2005/2006" -> 2005). 0 when there is none.
+ * SONG_PRODUCTION_YEAR is TEXT in the stock schema; the DB row stores the decimal year, and musicdb parses it
+ * back for the Albums-by-year order. */
+static int year_of(const char *s){
+    if(!s) return 0;
+    for(const char *p = s; *p; ){
+        if(*p < '0' || *p > '9'){ p++; continue; }
+        const char *e = p; while(*e >= '0' && *e <= '9') e++;
+        if(e - p == 4){
+            int y = (p[0]-'0')*1000 + (p[1]-'0')*100 + (p[2]-'0')*10 + (p[3]-'0');
+            if(y >= 1000) return y;
+        }
+        p = e;                                  /* skip the whole digit run: never read the first 4 of a longer number */
+    }
+    return 0;
+}
+static _Thread_local int g_tag_year;            /* first year any reader found in this file (0 = none) */
+static void tag_year_take(const char *v){ if(!g_tag_year) g_tag_year = year_of(v); }
 static void sort_take(int field, const unsigned char *p, size_t n){
     char value[LIBSORT_LEN];
     if(!libsort_text(value,p,n)) return;
@@ -331,18 +349,18 @@ static void sort_id3(const char *id, const unsigned char *p, size_t n){
 
 /* The fields a tag reader fills. A reader that streams its tag (reading only the parts it uses) saves them first and
  * puts them back if a read fails part way, so a failed read leaves them untouched, as the old whole-tag read did. */
-typedef struct { char title[TAGLEN], artist[TAGLEN], album[TAGLEN], genre[TAGLEN], album_artist[TAGLEN]; int track, disc; libsort_tags sort; } tag_fields;
+typedef struct { char title[TAGLEN], artist[TAGLEN], album[TAGLEN], genre[TAGLEN], album_artist[TAGLEN]; int track, disc, year; libsort_tags sort; } tag_fields;
 static void tags_save(tag_fields *s, const char *title,const char *artist,const char *album,const char *genre,
                       const char *album_artist, const int *track, const int *disc){
     snprintf(s->title,TAGLEN,"%s",title); snprintf(s->artist,TAGLEN,"%s",artist); snprintf(s->album,TAGLEN,"%s",album);
     snprintf(s->genre,TAGLEN,"%s",genre); snprintf(s->album_artist,TAGLEN,"%s",album_artist);
-    s->track = *track; s->disc = *disc; s->sort=g_tag_sort;
+    s->track = *track; s->disc = *disc; s->sort=g_tag_sort; s->year=g_tag_year;
 }
 static void tags_restore(const tag_fields *s, char *title,char *artist,char *album,char *genre,
                          char *album_artist, int *track, int *disc){
     snprintf(title,TAGLEN,"%s",s->title); snprintf(artist,TAGLEN,"%s",s->artist); snprintf(album,TAGLEN,"%s",s->album);
     snprintf(genre,TAGLEN,"%s",s->genre); snprintf(album_artist,TAGLEN,"%s",s->album_artist);
-    *track = s->track; *disc = s->disc; g_tag_sort=s->sort;
+    *track = s->track; *disc = s->disc; g_tag_sort=s->sort; g_tag_year=s->year;
 }
 
 /* Move a forward tag walk from file offset *at to `to`. A short gap is read through: a seek drops stdio's buffer, so
@@ -363,7 +381,8 @@ static int skip_to(FILE *f, off_t *at, off_t to){
 
 /* The ID3 text frames id3v2_read uses; every other frame body (APIC artwork above all) is never read. */
 static int id3_frame_used(const char *id){
-    static const char *const used[] = { "TIT2","TT2","TPE1","TP1","TALB","TAL","TCON","TCO","TRCK","TRK","TPOS","TPA","TPE2","TP2","TSOP","TSO2","TSOA","TXXX" };
+    static const char *const used[] = { "TIT2","TT2","TPE1","TP1","TALB","TAL","TCON","TCO","TRCK","TRK","TPOS","TPA","TPE2","TP2","TSOP","TSO2","TSOA","TXXX",
+                                        "TDRC","TYER","TYE","TDRL" };
     for(unsigned i = 0; i < sizeof used / sizeof used[0]; i++) if(!strcmp(id, used[i])) return 1;
     return 0;
 }
@@ -438,6 +457,7 @@ static int id3v2_read(FILE *f, char *title,char *artist,char *album,char *genre,
                 else if(!strcmp(k,"TRCK")||!strcmp(k,"TRK")) *track = tag_int(val);  /* "5" or "5/12" */
                 else if(!strcmp(k,"TPOS")||!strcmp(k,"TPA")) *disc  = tag_int(val);  /* part-of-set */
                 else if(!strcmp(k,"TPE2")||!strcmp(k,"TP2")){ if(!album_artist[0]) snprintf(album_artist,TAGLEN,"%s",val); }
+                else if(!strcmp(k,"TDRC")||!strcmp(k,"TYER")||!strcmp(k,"TYE")||!strcmp(k,"TDRL")) tag_year_take(val);
             }
         }
         p += fhdr + fsize;
@@ -445,7 +465,7 @@ static int id3v2_read(FILE *f, char *title,char *artist,char *album,char *genre,
     if(!ok || (!err0 && ferror(f))){ if(rerr)*rerr=1; tags_restore(&saved, title, artist, album, genre, album_artist, track, disc); }
     return 1;
 }
-/* ID3v1: last 128 bytes "TAG" + 30+30+30 title/artist/album (Latin-1). Fallback only. */
+/* ID3v1: last 128 bytes "TAG" + 30+30+30 title/artist/album (Latin-1) + year at 93..96. Fallback only. */
 static void id3v1_read(FILE *f, char *title,char *artist,char *album, int *rerr){
     /* fseek does NOT set the stream error indicator, so ferror() won't catch a seek IO failure.
      * A file smaller than 128 bytes fails this seek with EINVAL (benign -> just no ID3v1); only a
@@ -458,6 +478,7 @@ static void id3v1_read(FILE *f, char *title,char *artist,char *album, int *rerr)
     if(!title[0]){  id3_decode(0, t+3,  30, tmp,sizeof tmp); if(tmp[0]) snprintf(title, TAGLEN,"%s",tmp); }
     if(!artist[0]){ id3_decode(0, t+33, 30, tmp,sizeof tmp); if(tmp[0]) snprintf(artist,TAGLEN,"%s",tmp); }
     if(!album[0]){  id3_decode(0, t+63, 30, tmp,sizeof tmp); if(tmp[0]) snprintf(album, TAGLEN,"%s",tmp); }
+    if(!g_tag_year){ char y[5]={0}; id3_decode(0, t+93, 4, y, sizeof y); tag_year_take(y); }
 }
 
 static uint32_t le32(const unsigned char *p){ return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24); }
@@ -502,6 +523,7 @@ static int comments_with_provenance(const unsigned char *b, uint32_t len, char *
                 else if(!strcasecmp(k,"DISCNUMBER")  && !*disc)  *disc  = tag_int(v);
                 else if((!strcasecmp(k,"ALBUMARTIST")||!strcasecmp(k,"ALBUM ARTIST")) && !album_artist[0])
                     snprintf(album_artist,TAGLEN,"%s",v);
+                else if(!strcasecmp(k,"DATE")||!strcasecmp(k,"YEAR")||!strcasecmp(k,"ORIGINALDATE")) tag_year_take(v);
             }
         }
         off+=clen;
@@ -589,6 +611,7 @@ static void mp4_take(const unsigned char *key, const unsigned char *v, long vn,
     else if(key[0]==0xA9 && key[1]=='a'&&key[2]=='l'&&key[3]=='b' && !album[0])        mp4_str(v,vn,album);
     else if(key[0]==0xA9 && key[1]=='g'&&key[2]=='e'&&key[3]=='n' && !genre[0])        mp4_str(v,vn,genre);
     else if(!memcmp(key,"aART",4) && !album_artist[0])                                 mp4_str(v,vn,album_artist);
+    else if(key[0]==0xA9 && key[1]=='d'&&key[2]=='a'&&key[3]=='y'){ char y[TAGLEN]; mp4_str(v,vn,y); tag_year_take(y); }
     else if(!memcmp(key,"trkn",4) && vn>=4){ int t = ((int)v[2]<<8)|v[3]; if(t>0) *track = t; }  /* binary: [2 rsv][2 num][2 tot] */
     else if(!memcmp(key,"disk",4) && vn>=4){ int d = ((int)v[2]<<8)|v[3]; if(d>0) *disc  = d; }
 }
@@ -670,7 +693,7 @@ static int mp4_load_udta(FILE *f, unsigned char **out_buf, uint64_t *out_sz, int
 /* The ilst items mp4_take uses; every other item (the covr artwork above all) is seeked past, never read. */
 static int mp4_item_used(const unsigned char *key){
     static const unsigned char used[][4] = { {0xA9,'n','a','m'}, {0xA9,'A','R','T'}, {0xA9,'a','l','b'},
-                                             {0xA9,'g','e','n'}, {'a','A','R','T'}, {'t','r','k','n'}, {'d','i','s','k'}, {'s','o','a','r'}, {'s','o','a','a'}, {'s','o','a','l'} };
+                                             {0xA9,'g','e','n'}, {0xA9,'d','a','y'}, {'a','A','R','T'}, {'t','r','k','n'}, {'d','i','s','k'}, {'s','o','a','r'}, {'s','o','a','a'}, {'s','o','a','l'} };
     for(unsigned i = 0; i < sizeof used / sizeof used[0]; i++) if(!memcmp(key, used[i], 4)) return 1;
     return 0;
 }
@@ -963,6 +986,7 @@ static void ape_read(FILE *f, char *title,char *artist,char *album,char *genre,
                     else if(!strcasecmp(key,"Genre") && !genre[0]){ snprintf(genre,TAGLEN,"%s",v); genre_clean(genre); }
                     else if(!strcasecmp(key,"Track") && !*track) *track = tag_int(v);
                     else if(!strcasecmp(key,"Disc") && !*disc) *disc = tag_int(v);
+                    else if(!strcasecmp(key,"Year")) tag_year_take(v);
                     else if((!strcasecmp(key,"Album Artist")||!strcasecmp(key,"AlbumArtist")) && !album_artist[0])
                         snprintf(album_artist,TAGLEN,"%s",v);
                 }
@@ -1080,7 +1104,8 @@ static void wav_read(FILE *f, char *title,char *artist,char *album,char *genre,
                                 !memcmp(item,"IPRD",4) ? info.album :
                                 !memcmp(item,"IGNR",4) ? info.genre : NULL;
                     int is_track = !memcmp(item,"ITRK",4) || !memcmp(item,"IPRT",4);
-                    if(dst || is_track){
+                    int is_year = !memcmp(item,"ICRD",4) || !memcmp(item,"IYER",4);
+                    if(dst || is_track || is_year){
                         if(n > sizeof text || n > budget) goto bad;
                         budget -= n;
                         if(n && !ad_read_at(f,(off_t)p,text,n)) goto bad;
@@ -1093,6 +1118,7 @@ static void wav_read(FILE *f, char *title,char *artist,char *album,char *genre,
                         } else id3_decode(0,text,(int)bytes,val,TAGLEN);
                         if(dst && !dst[0]) snprintf(dst,TAGLEN,"%s",val);
                         if(is_track && !info.track) info.track=tag_int(val);
+                        if(is_year && !info.year) info.year=year_of(val);
                     }
                     p += n;
                     if((n&1) && p==stop) goto bad;
@@ -1110,7 +1136,9 @@ static void wav_read(FILE *f, char *title,char *artist,char *album,char *genre,
     if(!id.album[0]) snprintf(id.album,TAGLEN,"%s",info.album);
     if(!id.genre[0]) snprintf(id.genre,TAGLEN,"%s",info.genre);
     if(!id.track) id.track=info.track;
+    if(!g_tag_year) g_tag_year=info.year;
     id.sort=g_tag_sort;
+    id.year=g_tag_year;
     tags_restore(&id,title,artist,album,genre,album_artist,track,disc);
     return;
 bad:
@@ -1235,6 +1263,7 @@ static void wma_read(FILE *f, char *title,char *artist,char *album,char *genre,
                     else if(!strcmp(nm,"WM/Genre") && !genre[0]){ snprintf(genre,TAGLEN,"%s",val); genre_clean(genre); }
                     else if(!strcmp(nm,"WM/TrackNumber") && !*track) *track = tag_int(val);
                     else if(!strcmp(nm,"WM/PartOfSet") && !*disc) *disc = tag_int(val);
+                    else if(!strcmp(nm,"WM/Year")) tag_year_take(val);
                 }
                 p += vl;
             }
@@ -1254,10 +1283,12 @@ static void wma_read(FILE *f, char *title,char *artist,char *album,char *genre,
  *        is still playable. */
 static int tags_with_provenance(const char *path, const char *fname,
                           char *title,char *artist,char *album,char *genre,
-                          char *album_artist, int *track, int *disc, long long *dur_ms, int *title_tag){
-    title[0]=artist[0]=album[0]=genre[0]=album_artist[0]=0; *track=0; *disc=0; *dur_ms=0;
+                          char *album_artist, int *track, int *disc, int *year,
+                          long long *dur_ms, int *title_tag){
+    title[0]=artist[0]=album[0]=genre[0]=album_artist[0]=0; *track=0; *disc=0; *year=0; *dur_ms=0;
     if(title_tag) *title_tag=0;
     memset(&g_tag_sort,0,sizeof g_tag_sort);
+    g_tag_year=0;
     int rerr=0;
     FILE *f=fopen(path,"rb");
     if(!f)
@@ -1287,6 +1318,7 @@ static int tags_with_provenance(const char *path, const char *fname,
         if(*dur_ms==AD_CANCELLED || scan_cancelled(NULL)) return AD_CANCELLED;
     }
     str_trim(album_artist);   /* whitespace-only album-artist -> empty, so it never overwrites a good value */
+    *year = rerr ? 0 : g_tag_year;   /* a failed read must not store a partial year */
     if(title_tag && title[0]) *title_tag=1;
     if(!title[0]){                               /* filename (minus extension) */
         snprintf(title,TAGLEN,"%s",fname);
@@ -1301,8 +1333,8 @@ static int tags_with_provenance(const char *path, const char *fname,
 
 static int tags_from_file(const char *path, const char *fname,
                           char *title,char *artist,char *album,char *genre,
-                          char *album_artist, int *track, int *disc, long long *dur_ms){
-    return tags_with_provenance(path,fname,title,artist,album,genre,album_artist,track,disc,dur_ms,NULL);
+                          char *album_artist, int *track, int *disc, int *year, long long *dur_ms){
+    return tags_with_provenance(path,fname,title,artist,album,genre,album_artist,track,disc,year,dur_ms,NULL);
 }
 
 /* ---- SQLite: schema + insert ---- */
@@ -1322,16 +1354,17 @@ static const char *INS_SONG =
     /* Explicit ?N params so the existing bind_tags indices are unchanged: 1=PATH, 2..6=tags, 7..11=codes,
      * 12=ADD_TIME; 13=DISC, 14=TRACK, 15=ALBUM_ARTIST (NULL when absent), 16=ALBUM_ARTIST_CODE. DISC/TRACK/
      * ALBUM_ARTIST were hardcoded 0/0/NULL before (the 2026-09-05 audit flagged the missing metadata).
-     * IS_M3U/M3U_PATH/ACCENT are omitted so they take their schema DEFAULTs. 17=DURATION (ms, 0 = unknown). */
-    "ALBUM_ARTIST_CODE,TITLE_TAG) VALUES (?1,?2,?3,?4,?5,?6,?13,?14,0,0,0,0,?17,?7,?8,?9,?10,?11,?12,0,0,0,0,'','',0,?15,?16,?18);";
+     * IS_M3U/M3U_PATH/ACCENT are omitted so they take their schema DEFAULTs. 17=DURATION (ms, 0 = unknown),
+     * 18=TITLE_TAG, 19=SONG_PRODUCTION_YEAR (NULL when the tags carry no year). */
+    "ALBUM_ARTIST_CODE,TITLE_TAG) VALUES (?1,?2,?3,?4,?5,?6,?13,?14,0,0,0,0,?17,?7,?8,?9,?10,?11,?12,0,0,0,0,'',?19,0,?15,?16,?18);";
 /* MERGE (not delete+reinsert): UPDATE an existing PATH's metadata in place so its ID and ACCENT are
  * preserved - MEMORY_PLAY.MUSIC_ID (resume) and MY_LOVE.ID (favourites) are ID-keyed, so a delete+
  * reinsert with fresh autoincrement IDs used to break resume + favourites and wipe the art-accent cache
  * on every rescan. ADD_TIME is intentionally left untouched here (keep the original add time). */
 static const char *UPD_SONG =
     /* Explicit ?N: 1..5=tags, 6..10=codes, 11=PATH (WHERE); 12=DISC, 13=TRACK, 14=ALBUM_ARTIST,
-     * 15=ALBUM_ARTIST_CODE. Now re-populates disc/track/album-artist on every rescan too (was omitted,
-     * so existing rows never gained the metadata). */
+     * 15=ALBUM_ARTIST_CODE, 16=DURATION, 17=TITLE_TAG, 18=SONG_PRODUCTION_YEAR. Now re-populates
+     * disc/track/album-artist on every rescan too (was omitted, so existing rows never gained the metadata). */
     "UPDATE SONG SET NAME=?1,TITLE=?2,ALBUM=?3,ARTIST=?4,GENRE=?5,"
     "NAME_CODE=?6,TITLE_CODE=?7,ALBUM_CODE=?8,ARTIST_CODE=?9,GENRE_CODE=?10,"
     /* Only FILL IN disc/track/album-artist we actually extracted; keep any existing (e.g. stock-written)
@@ -1340,6 +1373,7 @@ static const char *UPD_SONG =
     "TRACK=CASE WHEN ?13>0 THEN ?13 ELSE TRACK END,"
     "ALBUM_ARTIST=CASE WHEN ?14 IS NOT NULL THEN ?14 ELSE ALBUM_ARTIST END,"
     "ALBUM_ARTIST_CODE=CASE WHEN ?14 IS NOT NULL THEN ?15 ELSE ALBUM_ARTIST_CODE END,"
+    "SONG_PRODUCTION_YEAR=CASE WHEN ?18 IS NOT NULL THEN ?18 ELSE SONG_PRODUCTION_YEAR END,"
     /* Store this opened file's length, including 0 on inspection failure; cancellation rolls back. */
     "DURATION=?16,TITLE_TAG=?17 "
     "WHERE PATH=?11;";
@@ -1446,6 +1480,11 @@ static void bind_meta(sqlite3_stmt *s, int d0, int disc, int track, const char *
     if(aa && aa[0]){ sqlite3_bind_text(s, d0+2, aa, -1, SQLITE_TRANSIENT); sqlite3_bind_int(s, d0+3, code4(aa)); }
     else          { sqlite3_bind_null(s, d0+2);                            sqlite3_bind_int(s, d0+3, 0); }
 }
+/* SONG_PRODUCTION_YEAR is TEXT: the decimal year, or NULL when the file carries none. */
+static void bind_year(sqlite3_stmt *s, int p, int year){
+    if(year > 0){ char y[12]; snprintf(y, sizeof y, "%d", year); sqlite3_bind_text(s, p, y, -1, SQLITE_TRANSIENT); }
+    else sqlite3_bind_null(s, p);
+}
 /* Record a path in `seen` WITHOUT touching its row - used to PRESERVE an existing row for a file we
  * couldn't index this pass (ENOENT / unreadable), so the vanished-row prune doesn't delete it. If we
  * can't even record it, block the prune (conservative: never delete a file we failed to preserve). */
@@ -1460,8 +1499,8 @@ static void mark_seen(const char *path){
 static void upsert_song(const char *path, const char *fname){
     if(g_scan_err) return;   /* an earlier write failed -> don't add writes to a possibly rolled-back txn */
     char title[TAGLEN],artist[TAGLEN],album[TAGLEN],genre[TAGLEN],album_artist[TAGLEN];
-    int track=0, disc=0, title_tag=0; long long dur_ms=0;
-    int tst = tags_with_provenance(path, fname, title, artist, album, genre, album_artist, &track, &disc, &dur_ms, &title_tag);
+    int track=0, disc=0, title_tag=0, year=0; long long dur_ms=0;
+    int tst = tags_with_provenance(path, fname, title, artist, album, genre, album_artist, &track, &disc, &year, &dur_ms, &title_tag);
     if(tst==AD_CANCELLED || atomic_load(&g_abort)){ g_scan_err=1; return; }
     if(tst == 0){
         mark_seen(path);   /* observed, but it may back virtual CUE tracks */
@@ -1534,6 +1573,7 @@ static void upsert_song(const char *path, const char *fname){
         bind_meta(g_upd, 12, disc, track, album_artist);
         sqlite3_bind_int64(g_upd, 16, (sqlite3_int64)dur_ms);
         sqlite3_bind_int(g_upd,17,title_tag);
+        bind_year(g_upd, 18, year);
         if(sqlite3_step(g_upd)!=SQLITE_DONE){ g_scan_err=1; return; }
         if(sqlite3_changes(g_db) > 0){
             if(!libsort_write(g_db,path,&g_tag_sort)){ g_scan_err=1; return; }                     /* existing PATH updated in place */
@@ -1550,6 +1590,7 @@ static void upsert_song(const char *path, const char *fname){
     sqlite3_bind_int64(g_ins, 17, (sqlite3_int64)dur_ms);   /* normalized above: failures are unknown */
     if(tst<0) sqlite3_bind_null(g_ins,18);
     else sqlite3_bind_int(g_ins,18,title_tag);
+    bind_year(g_ins, 19, year);
     if(sqlite3_step(g_ins)==SQLITE_DONE){
         if(tst==1 && !libsort_write(g_db,path,&g_tag_sort)){ g_scan_err=1; return; }
         pthread_mutex_lock(&g_mu); g_done++; pthread_mutex_unlock(&g_mu); }
@@ -1586,7 +1627,7 @@ static long long g_cue_bytes;
 static sqlite3_stmt *g_cue_up, *g_cue_in, *g_cue_seen;   /* prepared once per scan (cue_finish) */
 typedef struct { int num; long long ms; char title[TAGLEN], perf[TAGLEN]; } cue_track_t;
 typedef struct { char name[MAXPATH]; int first, ntr; } cue_file_t;   /* its tracks: tr[first .. first+ntr) */
-typedef struct { char title[TAGLEN], perf[TAGLEN], genre[TAGLEN]; int nfiles, ntr, bad;
+typedef struct { char title[TAGLEN], perf[TAGLEN], genre[TAGLEN]; int nfiles, ntr, bad, year;
                  cue_file_t f[CUE_MAX_FILES]; cue_track_t tr[CUE_MAX_TRACKS]; } cue_sheet_t;   /* ~120 KB, one per scan */
 static char (*g_cues)[MAXPATH];   /* .cue paths seen by the walk (processed after it) */
 static int g_ncues, g_cues_cap;
@@ -1674,6 +1715,10 @@ static void cue_parse(char *text, cue_sheet_t *cs){
         } else if(kw(p, "REM") && !t){
             char *q = p + 3; while(*q == ' ' || *q == '\t') q++;
             if(kw(q, "GENRE")) cue_value(q + 5, cs->genre, TAGLEN);
+            else if(!cs->year && (kw(q, "DATE") || kw(q, "YEAR"))){
+                char v[TAGLEN]; cue_value(q + 5, v, sizeof v);
+                cs->year = year_of(v);
+            }
         }
     }
 }
@@ -1718,12 +1763,14 @@ static int cue_backing_ex(const char *cue_path, const char *name, char *out, int
 static int cue_backing(const char *cue_path, const char *name, char *out, int cap){ return cue_backing_ex(cue_path, name, out, cap, cue_seen); }
 static const char *CUE_UPD =
     "UPDATE SONG SET NAME=?3,TITLE=?4,ALBUM=?5,ARTIST=?6,GENRE=?7,OFFSET=?8,DURATION=?9,NAME_CODE=?10,TITLE_CODE=?11,"
-    "ALBUM_CODE=?12,ARTIST_CODE=?13,GENRE_CODE=?14 WHERE PATH=?1 AND TRACK=?2 AND COALESCE(IS_CUE,0)=1;";
+    "ALBUM_CODE=?12,ARTIST_CODE=?13,GENRE_CODE=?14,"
+    "SONG_PRODUCTION_YEAR=CASE WHEN ?15 IS NOT NULL THEN ?15 ELSE SONG_PRODUCTION_YEAR END "
+    "WHERE PATH=?1 AND TRACK=?2 AND COALESCE(IS_CUE,0)=1;";
 static const char *CUE_INS =
     "INSERT INTO SONG (PATH,TRACK,NAME,TITLE,ALBUM,ARTIST,GENRE,OFFSET,DURATION,NAME_CODE,TITLE_CODE,ALBUM_CODE,ARTIST_CODE,"
     "GENRE_CODE,ADD_TIME,DISC,IS_CUE,IS_ISO,IS_DSD,SAMPLE_RATE,BIT_PER_SAMPLE,CHANNELS,BIT_RATE,SONG_MIMETYPE,"
     "SONG_PRODUCTION_YEAR,IS_SELECT,ALBUM_ARTIST,ALBUM_ARTIST_CODE) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,"
-    "?15,2147483647,1,0,0,0,0,0,0,NULL,NULL,0,NULL,2147483647);";
+    "?15,2147483647,1,0,0,0,0,0,0,NULL,?16,0,NULL,2147483647);";
 static int db_exec_path(const char *sql, const char *path, const char *extra){
     sqlite3_stmt *s = NULL;
     if(sqlite3_prepare_v2(g_db, sql, -1, &s, NULL) != SQLITE_OK) return -1;
@@ -1744,8 +1791,8 @@ static int cue_write_file(const cue_sheet_t *cs, const cue_file_t *f, const char
       if(rc == SQLITE_ROW) claimed = 1; else if(rc != SQLITE_DONE) return -1;
       if(claimed) return 0; }
     const char *base = strrchr(audio, '/'); base = base ? base + 1 : audio;
-    char title[TAGLEN], artist[TAGLEN], album[TAGLEN], genre[TAGLEN], aa[TAGLEN]; int trk = 0, disc = 0; long long dur = 0;
-    int tst = tags_from_file(audio, base, title, artist, album, genre, aa, &trk, &disc, &dur);
+    char title[TAGLEN], artist[TAGLEN], album[TAGLEN], genre[TAGLEN], aa[TAGLEN]; int trk = 0, disc = 0, year = 0; long long dur = 0;
+    int tst = tags_from_file(audio, base, title, artist, album, genre, aa, &trk, &disc, &year, &dur);
     if(tst <= 0 || dur < 0){ protect_root(audio, 0, "cue-audio-read"); return 0; }
     if(dur == 0) return 0;                  /* readable, length unknown -> ordinary row */
     if(has_ext(audio, ".m4b")) return 0;                /* an audiobook: never a CUE row in the music table */
@@ -1775,6 +1822,7 @@ static int cue_write_file(const cue_sheet_t *cs, const cue_file_t *f, const char
       int crc = sqlite3_step(cv); sqlite3_finalize(cv);
       if(crc != SQLITE_DONE) return -1; }
     int rc = 1;
+    int yr = cs->year > 0 ? cs->year : year;             /* REM DATE/YEAR wins; else the audio file's tag */
     char keep[CUE_MAX_TRACKS * 4 + 8] = ""; int kl = 0;
     for(int i = 0; i < f->ntr && rc == 1; i++){
         const cue_track_t *t = &tr[i];
@@ -1799,6 +1847,7 @@ static int cue_write_file(const cue_sheet_t *cs, const cue_file_t *f, const char
             sqlite3_bind_int(s, 10, code4(name)); sqlite3_bind_int(s, 11, code4(tt)); sqlite3_bind_int(s, 12, code4(tb));
             sqlite3_bind_int(s, 13, code4(ta)); sqlite3_bind_int(s, 14, code4(tg));
             if(pass) sqlite3_bind_int64(s, 15, (sqlite3_int64)time(NULL));
+            bind_year(s, pass ? 16 : 15, yr);
             if(sqlite3_step(s) != SQLITE_DONE){ rc = -1; break; }
             if(!pass && sqlite3_changes(g_db) > 0) break;   /* existing row updated in place (keeps its ID) */
         }

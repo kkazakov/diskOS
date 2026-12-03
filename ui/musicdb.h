@@ -37,6 +37,7 @@ typedef struct {
     char genre[MDB_STR];    /* GENRE field - used here as user mood/tag */
     int  dur_ms;
     int  track;             /* SONG.TRACK (0 = none) - shown in album lists with Track Numbers on */
+    int  year;              /* SONG.SONG_PRODUCTION_YEAR parsed to 4 digits (0 = unknown) */
     int  love_id;           /* MY_LOVE.ID - set only by mdb_favorites (the V2.57 type-6 start index), else unset */
     /* The stock sort codes stored on the row (mdb_load only; 0 when the schema has none): the Artists/Albums/Genres lists
      * order by these exactly as the player's own queries do, so non-Latin names land where stock puts them. */
@@ -95,8 +96,12 @@ int  mdb_artist_plan(const char *key, mdb_plan_t *plan);                        
  * (grouped per mdb_artist_mode) or a genre name. */
 #define MDB_SCOPE_ARTIST 1
 #define MDB_SCOPE_GENRE  2
-int  mdb_scope_albums(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap);   /* distinct non-empty albums in scope, by name; returns the FULL count (rows written up to cap; artists/counts optional) */
-int  mdb_scope_albums_buckets(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap, char *buckets); /* same rows/count; optional effective A-Z buckets */
+int  mdb_scope_albums(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap);   /* distinct non-empty albums in scope (ARTIST: per mdb_scope_album_order); returns the FULL count (rows written up to cap; artists/counts optional) */
+int  mdb_scope_albums_buckets(int kind, const char *key, char names[][MDB_STR], char artists[][MDB_STR], int *counts, int cap, char *buckets, int *years); /* same rows/count; optional effective A-Z buckets and album years */
+/* How an ARTIST's album list is ordered: 0 = alphabetical, 1 = year descending (default), 2 = year ascending.
+ * Albums with no year sort last either way; only the Artists drill uses it (Genres and the Albums list stay alphabetical). */
+void mdb_set_scope_album_order(int mode);
+int  mdb_scope_album_order(void);
 int  mdb_scope_album_songs(int kind, const char *key, const char *album, const mdb_song_t **out, int cap);  /* that album's songs in scope, player album order; returns the rows written (<= cap; out NULL = full count) */
 int  mdb_scope_album_plan(int kind, const char *key, const char *album, mdb_plan_t *plan);   /* type 7 (artist) / 8 (genre) when exact, else 5; 1 = built (caller frees) */
 static inline int mdb_id_cmp(const void *a, const void *b){

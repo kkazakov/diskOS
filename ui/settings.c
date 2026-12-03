@@ -220,6 +220,14 @@ static void apply_artist_class(int v){
         lv_async_call(detail_refresh_async, NULL);
     }
 }
+static void apply_album_order(int v){
+    mdb_set_scope_album_order(v);
+    library_refresh();                       /* an open Artists drill rebuilds in the new order */
+}
+static void apply_album_year(int v){
+    (void)v;
+    library_refresh();                       /* redraw the album rows with/without the year prefix */
+}
 /* Play Through Folders (stock FOLDER_JUMP via 0687): the player owns the value (mirrored at startup); a failed send
  * puts the switch back. */
 static void apply_folder_jump(int v){
@@ -650,6 +658,7 @@ void settings_apply_startup(int restore_brightness){
     { int ac = mdb_artist_class_type();                 /* the player's Artist / Album Artist grouping (it owns it) */
       if(ac >= 0 && ac != cfg_get_int("artist_class", 0)) cfg_set_int("artist_class", ac);
       mdb_set_artist_mode(ac == 1); }                   /* unknown -> by artist, as the player's queue can't be matched */
+    mdb_set_scope_album_order(cfg_get_int("album_order", 1));   /* Artists drill: year newest by default */
     { int fj = mdb_sysconfig_folder_jump();             /* the player's Play Through Folders switch (it owns it) */
       if(fj >= 0 && fj != cfg_get_int("folder_jump", 0)) cfg_set_int("folder_jump", fj); }
     power_startup_mirror();        /* the player's own Idle poweroff / Charging optimization values */
@@ -705,6 +714,7 @@ static const char *const OPT_GAIN[]   = { "Low", "High" };
 static const char *const OPT_DFILTER[]= { "Fast LL","Slow LL","Slow PC","Fast PC","NOS","Wideband" };
 static const char *const OPT_MEMORY[] = { "Off", "Position", "Song" };
 static const char *const OPT_ARTISTCLASS[] = { "By Artist", "By Album Artist" };
+static const char *const OPT_ALBUMORDER[]  = { "Alphabetical", "Year (Newest)", "Year (Oldest)" };
 static const char *const OPT_ROTATION[] = { "Normal", "Turn 90", "Turn 180", "Turn 270" };   /* stock values 0..3 */
 static const char *const OPT_VOLKEY[] = { "Switch Track", "Adjust Volume" };
 
@@ -757,6 +767,9 @@ static const setting_t TABLE[] = {
     { "Display", "Screensaver", "Screen Off",  ST_CYCLER, "screenoff_idx", 0,0,0, OPT_POWER, 5, NULL, NULL, 3 },
     /* ---- Library ---- */
     { "Library", "Browsing", "Artists",     ST_CYCLER, "artist_class", 0,0,0, OPT_ARTISTCLASS, 2, NULL, apply_artist_class, 0 },
+    { "Library", "Browsing", "Album Order", ST_CYCLER, "album_order", 0,0,0, OPT_ALBUMORDER, 3, NULL, apply_album_order, 1,
+      "Albums under an artist" },
+    { "Library", "Browsing", "Show Album Year", ST_TOGGLE, "album_year", 0,1,1, NULL, 0, NULL, apply_album_year, 0 },
     { "Library", "Browsing", "Track Numbers", ST_TOGGLE, "track_numbers", 0,1,1, NULL, 0, NULL, apply_track_numbers, 0 },
     { "Library", "Browsing", "Album View",  ST_CYCLER, "album_view", 0,0,0, OPT_ALBUMVIEW, 2, NULL, NULL, 0 },
     { "Library", "Artwork and lyrics", "Online Album Art", ST_TOGGLE, "online_art", 0,1,1, NULL, 0, NULL, apply_online_art, 0 },
