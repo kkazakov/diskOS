@@ -18,7 +18,7 @@
 #include "config.h"
 #include "i18n.h"
 
-enum { VIEW_MENU, VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_PLAYLISTS, VIEW_FAVS, VIEW_GENRES, VIEW_GROUP, VIEW_MOSTPLAYED, VIEW_RECENT, VIEW_HISTORY, VIEW_COUNT };
+enum { VIEW_MENU, VIEW_SONGS, VIEW_ALBUMS, VIEW_ARTISTS, VIEW_PLAYLISTS, VIEW_FAVS, VIEW_FAV_ALBUMS, VIEW_GENRES, VIEW_GROUP, VIEW_MOSTPLAYED, VIEW_RECENT, VIEW_HISTORY, VIEW_COUNT };
 #define CAT_FOLDERS 1000   /* menu sentinel: opens the folder browser (a screen, not a library view) */
 #define CAT_BOOKS   1001   /* menu sentinel: opens the Books (audiobook) screen */
 
@@ -44,6 +44,7 @@ static int  g_scope_from_albums = 0;   /* the flat list was opened from the albu
 static char g_scope_album[MDB_STR];
 static int  g_scope_total = 0;   /* songs in the whole scope (the "All Songs" row's count) */
 static int g_deeplink = 0;    /* drill opened from the NP hub -> back leaves the Library */
+static int g_back_view = 0;   /* a drill opened from a non-Albums list -> Back returns to that view */
 static int g_has_header = 0;   /* a Play All / Shuffle row is the first list child */
 static int g_hdr_extra_px = 0; /* extra leading height above the rows (the album cover header), for scroll math */
 static char g_drill[MDB_STR];
@@ -65,7 +66,11 @@ static void lib_alloc_buffers(int songs);
 static void lib_ensure_first_cap(int need);
 static void lib_ensure_group_cap(int need);   /* grow group buffers to an exact count (artist view) */
 static void lib_ensure_fav_cap(int need);     /* copied rows can outnumber songs */
+static void lib_ensure_afav_cap(int need);    /* favourite album rows (keys + song counts) */
 static mdb_song_t *g_favs = NULL;
+static mdb_album_key_t *g_afav = NULL;   /* favourite albums of the open Favourite Albums list */
+static int *g_afav_ct = NULL;            /* their song counts */
+static int  g_afav_cap = 0, g_afav_n = 0;
 static char (*g_plnames)[MDB_STR] = NULL;   /* dynamic: grown to the real playlist count (no 64 cap) */
 static long *g_plids = NULL;
 static int  *g_plcounts = NULL;
@@ -155,6 +160,8 @@ static void reload_async(void *p){ (void)p; library_reload(); }
  * accident, so removal needs an explicit confirm). ------------------------ */
 static lv_obj_t *g_fav_modal;
 static int       g_fav_pending_id;
+static int       g_fav_pending_album;    /* 1 = the pending removal is an album favourite */
+static mdb_album_key_t g_fav_pending_key;
 static unsigned  g_fav_pending_generation;
 static void fav_modal_close(void){
     if(g_fav_modal){ lv_obj_delete_async(g_fav_modal); g_fav_modal = NULL; }
@@ -162,8 +169,11 @@ static void fav_modal_close(void){
 static void fav_cancel_cb(lv_event_t *e){ if(lv_event_get_code(e)==LV_EVENT_CLICKED) fav_modal_close(); }
 static void fav_confirm_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
-    if(g_fav_pending_generation!=g_rows.generation || g_view!=VIEW_FAVS){ fav_modal_close(); return; }
-    if(!mdb_unfavorite(g_fav_pending_id)){
+    if(g_fav_pending_generation!=g_rows.generation ||
+       (g_view!=VIEW_FAVS && g_view!=VIEW_FAV_ALBUMS)){ fav_modal_close(); return; }
+    int ok = g_fav_pending_album ? mdb_album_fav_set(&g_fav_pending_key, 0)
+                                 : mdb_unfavorite(g_fav_pending_id);
+    if(!ok){
         ui_toast("Couldn't remove favourite - try again"); return;
     }
     fav_modal_close();
@@ -183,10 +193,7 @@ static void fav_modal_pill(lv_obj_t *card, int x, const char *txt, theme_color_r
     lv_obj_set_style_text_color(l, theme_color(col), 0);
     lv_obj_center(l);
 }
-static void fav_confirm(int i){   /* i = the row's index into g_favs */
-    g_fav_pending_generation=g_rows.generation;
-    g_fav_pending_id = g_favs[i].love_id;   /* MY_LOVE.ID: removes exactly this row, even if its song left SONG */
-    const char *title = g_favs[i].title[0] ? g_favs[i].title : "this song";
+static void fav_modal_show(const char *heading, const char *name){
     fav_modal_close();
     g_fav_modal = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(g_fav_modal);
@@ -204,12 +211,12 @@ static void fav_confirm(int i){   /* i = the row's index into g_favs */
     lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_t *t = indic_label_create(card);
-    lv_label_set_text(t, "Remove from Favourites?");
+    lv_label_set_text(t, heading);
     lv_obj_set_style_text_font(t, TF(UI_16), 0);
     lv_obj_set_style_text_color(t, TC(TEXT_PRIMARY), 0);
     lv_obj_align(t, LV_ALIGN_TOP_MID, 0, 24);
     lv_obj_t *s = indic_label_create(card);
-    lv_label_set_text(s, title);
+    lv_label_set_text(s, name);
     lv_label_set_long_mode(s, LV_LABEL_LONG_DOT);
     lv_obj_set_width(s, 224);
     lv_obj_set_style_text_align(s, LV_TEXT_ALIGN_CENTER, 0);
@@ -218,6 +225,19 @@ static void fav_confirm(int i){   /* i = the row's index into g_favs */
     lv_obj_align(s, LV_ALIGN_TOP_MID, 0, 52);
     fav_modal_pill(card, -58, "Cancel", THEME_CLR_TEXT_SECONDARY, fav_cancel_cb);
     fav_modal_pill(card,  58, "Remove", THEME_CLR_STATUS_DANGER, fav_confirm_cb);
+}
+static void fav_confirm(int i){   /* i = the row's index into g_favs */
+    g_fav_pending_generation=g_rows.generation;
+    g_fav_pending_album=0;
+    g_fav_pending_id = g_favs[i].love_id;   /* MY_LOVE.ID: removes exactly this row, even if its song left SONG */
+    fav_modal_show("Remove from Favourites?", g_favs[i].title[0] ? g_favs[i].title : "this song");
+}
+static void afav_confirm(int i){  /* i = the row's index into g_afav */
+    if(i<0 || i>=g_afav_n) return;
+    g_fav_pending_generation=g_rows.generation;
+    g_fav_pending_album=1;
+    g_fav_pending_key=g_afav[i];
+    fav_modal_show("Remove Album from Favourites?", g_afav[i].album[0] ? g_afav[i].album : "this album");
 }
 
 /* Favourites rows: short tap plays, long-press asks to remove. (SHORT_CLICKED
@@ -235,6 +255,20 @@ static void fav_row_cb(lv_event_t *e){
     } else if(c == LV_EVENT_LONG_PRESSED){
         fav_confirm(i);
     }
+}
+/* Favourite Albums rows: short tap opens the album, long-press asks to remove. */
+static void afav_row_cb(lv_event_t *e){
+    lv_event_code_t c = lv_event_get_code(e);
+    int i = row_slot_index(lv_event_get_user_data(e));
+    if(g_view != VIEW_FAV_ALBUMS || i < 0 || i >= g_afav_n) return;
+    if(c == LV_EVENT_SHORT_CLICKED){
+        /* open the album drill in place; Back returns to this list (not the global Albums view) */
+        g_back_view = VIEW_FAV_ALBUMS;
+        g_view = VIEW_GROUP; g_drill_kind = 1; g_scope_lvl = 0; g_scope_from_albums = 0; g_deeplink = 0;
+        snprintf(g_drill, MDB_STR, "%s", g_afav[i].album);
+        place_forget();
+        library_reload();
+    } else if(c == LV_EVENT_LONG_PRESSED) afav_confirm(i);
 }
 static void playlist_cb(lv_event_t *e){
     if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
@@ -295,13 +329,14 @@ static void menu_cb(lv_event_t *e){
     if(v==CAT_BOOKS){ books_open(); return; }             /* audiobooks: a screen, not a library view */
     if(v==VIEW_ALBUMS && cfg_get_int("album_view", 0)==1){ screen_show(SCR_ALBUMWALL); return; }  /* cover flow */
     g_view=v;
-    g_drill_kind=0; library_reload();
+    g_drill_kind=0; g_back_view=0; library_reload();
 }
 /* Step one level back WITHIN the library (drill-in -> its category list -> the
  * category menu). Returns 1 if it handled an internal step, 0 if already at the
  * top menu (so the caller should leave the Library screen). */
 int library_back(void){
     if(g_view==VIEW_GROUP){
+        if(g_drill_kind==1 && g_back_view){ g_view=g_back_view; g_back_view=0; g_drill_kind=0; g_scope_lvl=0; library_reload(); return 1; }
         if(g_drill_kind!=1 && g_scope_lvl==2){ g_scope_lvl=1; library_reload(); return 1; }   /* album songs -> that scope's albums */
         if(g_drill_kind!=1 && g_scope_lvl==0 && g_scope_from_albums){ g_scope_from_albums=0; g_scope_lvl=1; library_reload(); return 1; }   /* All Songs -> albums */
         if(g_deeplink){  /* opened from the hub -> leave Library entirely (back to hub) */
@@ -394,6 +429,13 @@ static void row_text(int i, const char **top, const char **sub, char *right, siz
         if(g_view!=VIEW_ARTISTS) snprintf(right, cap, "%d", g_gcounts[i]);
         return;
     }
+    if(g_view==VIEW_FAV_ALBUMS){
+        if(i<0 || i>=g_afav_n) return;
+        *top = g_afav[i].album[0] ? g_afav[i].album : "Unknown album";
+        *sub = (g_afav[i].owner_null || !g_afav[i].owner[0]) ? "Unknown artist" : g_afav[i].owner;
+        snprintf(right, cap, "%d", g_afav_ct[i]);
+        return;
+    }
     const mdb_song_t *song = g_view==VIEW_FAVS || g_view==VIEW_MOSTPLAYED || g_view==VIEW_RECENT ? &g_favs[i] : g_buf[i];
     *top = song->title[0] || g_view==VIEW_FAVS ? song->title : "Untitled";
     *sub = song->artist; *kind = KIT_VALUE_DURATION;
@@ -420,6 +462,9 @@ static void bind_row(row_slot_t *slot, int fresh){
         } else if(g_view==VIEW_FAVS){
             ui_on(r, fav_row_cb, LV_EVENT_SHORT_CLICKED, slot, "library.fav_row", UI_CORE);
             ui_on(r, fav_row_cb, LV_EVENT_LONG_PRESSED, slot, "library.fav_row.long", UI_CORE);
+        } else if(g_view==VIEW_FAV_ALBUMS){
+            ui_on(r, afav_row_cb, LV_EVENT_SHORT_CLICKED, slot, "library.afav_row", UI_CORE);
+            ui_on(r, afav_row_cb, LV_EVENT_LONG_PRESSED, slot, "library.afav_row.long", UI_CORE);
         } else if(g_view==VIEW_GROUP && g_drill_kind!=1 && g_scope_lvl==2)
             ui_on(r, scope_song_cb, LV_EVENT_CLICKED, slot, "library.scope_song", UI_CORE);
         else ui_on(r, song_cb, LV_EVENT_CLICKED, slot, "library.song", UI_CORE);
@@ -738,7 +783,50 @@ static void add_plist_row(int centered){
     g_has_header = 2;                            /* Play All / Shuffle + this row */
 }
 
-static const char *VIEW_TITLE[] = { "Library","Songs","Albums","Artists","Playlists","Favourites","Genres","","Most Played","Recently Played","History" };
+/* Favourite/unfavourite the open album from its song list. The key comes from the first song's row (the same
+ * (album artist, album) identity the Albums view uses), so it works from any drill, including a split-artist one. */
+static int drill_album_key(mdb_album_key_t *k){
+    if(!g_buf || !g_buf[0]) return 0;            /* called while the list is being built: g_count is not set yet */
+    char path[TRACK_PATH_MAX];
+    if(mdb_song_path(g_buf[0]->id, path, sizeof path) <= 0) return 0;
+    return mdb_album_key_by_path(path, k) > 0;
+}
+static void albumfav_cb(lv_event_t *e){
+    if(lv_event_get_code(e)!=LV_EVENT_CLICKED) return;
+    mdb_album_key_t k;
+    if(!drill_album_key(&k)){ ui_toast("No album info"); return; }
+    int on = mdb_album_fav_get(&k);
+    if(on < 0){ ui_toast("Library busy - try again"); return; }
+    if(mdb_album_fav_set(&k, !on) < 0){ ui_toast("Couldn't change favourite - try again"); return; }
+    ui_toast(on ? "Removed from Favourite Albums" : "Added to Favourite Albums");
+    lv_async_call(reload_async, NULL);          /* the row label flips with the stored state */
+}
+static void add_albumfav_row(int centered){
+    mdb_album_key_t k;
+    if(!drill_album_key(&k)) return;            /* no keyable album (no album tag): nothing to favourite */
+    int on = mdb_album_fav_get(&k);
+    if(on < 0) return;
+    lv_obj_t *r = lv_obj_create(g_list);
+    lv_obj_remove_style_all(r);
+    lv_obj_set_size(r, centered ? 286 : 268, ROW_H);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t *b = lv_button_create(r);
+    lv_obj_remove_style_all(b);
+    lv_obj_set_size(b, 190, 44); lv_obj_align(b, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_style_radius(b, 12, 0);
+    lv_obj_set_style_bg_color(b, TC(SURFACE), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, TC(SURFACE_PRESSED), LV_STATE_PRESSED);
+    ui_on(b, albumfav_cb, LV_EVENT_CLICKED, NULL, "library.albumfav", UI_CORE);
+    lv_obj_t *l = indic_label_create(b);
+    lv_label_set_text(l, tr(on ? "Remove Album from Favourites" : "Add Album to Favourites"));
+    lv_obj_set_style_text_font(l, TF(UI_14), 0);
+    lv_obj_set_style_text_color(l, TC(TEXT_PRIMARY), 0);
+    lv_obj_center(l);
+    g_has_header = 3;                            /* Play All / Shuffle + Playlist + this row */
+}
+
+static const char *VIEW_TITLE[] = { "Library","Songs","Albums","Artists","Playlists","Favourites","Favourite Albums","Genres","","Most Played","Recently Played","History" };
 /* keep VIEW_TITLE[] in lockstep with the view enum so VIEW_TITLE[g_view] can't read out of bounds */
 _Static_assert(sizeof(VIEW_TITLE)/sizeof(VIEW_TITLE[0]) == VIEW_COUNT, "VIEW_TITLE must have one entry per view");
 
@@ -762,7 +850,7 @@ static void library_reload_read(void){
     static int s_group_hold_hint=0, s_fav_hold_hint=0;
     if((g_view==VIEW_ALBUMS || g_view==VIEW_ARTISTS || g_view==VIEW_GENRES) && !s_group_hold_hint){
         s_group_hold_hint=1; ui_toast("Hold an item to play all");
-    } else if(g_view==VIEW_FAVS && !s_fav_hold_hint){
+    } else if((g_view==VIEW_FAVS || g_view==VIEW_FAV_ALBUMS) && !s_fav_hold_hint){
         s_fav_hold_hint=1; ui_toast("Hold to remove");
     }
 
@@ -770,8 +858,8 @@ static void library_reload_read(void){
 
     if(g_view==VIEW_MENU){
         /* "Most Played" + "Recently Played" are play STATS, not catalog axes -> grouped under History */
-        static const char *CATS[] = { "Songs","Albums","Artists","Genres","Playlists","Favourites","Folders","Books","History" };
-        static const int   CATV[] = { VIEW_SONGS,VIEW_ALBUMS,VIEW_ARTISTS,VIEW_GENRES,VIEW_PLAYLISTS,VIEW_FAVS,CAT_FOLDERS,CAT_BOOKS,VIEW_HISTORY };
+        static const char *CATS[] = { "Songs","Albums","Artists","Genres","Playlists","Favourites","Favourite Albums","Folders","Books","History" };
+        static const int   CATV[] = { VIEW_SONGS,VIEW_ALBUMS,VIEW_ARTISTS,VIEW_GENRES,VIEW_PLAYLISTS,VIEW_FAVS,VIEW_FAV_ALBUMS,CAT_FOLDERS,CAT_BOOKS,VIEW_HISTORY };
         for(int i=0;i<(int)(sizeof CATS/sizeof CATS[0]);i++){
             if(!DISKOS_AUDIOBOOKS && CATV[i]==CAT_BOOKS) continue;   /* compile-time gate (DISKOS_AUDIOBOOKS, currently 1): hides the Books row when the audiobook feature is built out */
             lv_obj_t *r = base_row();
@@ -831,7 +919,10 @@ static void library_reload_read(void){
         int is_album = (g_view==VIEW_GROUP && (g_drill_kind==1 || g_scope_lvl==2));
         if(is_album) add_album_cover_header(g_scope_lvl==2 && g_drill_kind!=1 ? g_scope_album : g_drill, n>0 ? g_buf[0]->artist : NULL);  /* album drill: cover on top */
         add_play_header(is_album);                                       /* centre the pair under the album cover */
-        if(g_view==VIEW_GROUP) add_plist_row(is_album);                  /* album / artist / genre: add these songs to a playlist */
+        if(g_view==VIEW_GROUP){
+            add_plist_row(is_album);                                     /* album / artist / genre: add these songs to a playlist */
+            if(is_album) add_albumfav_row(is_album);                     /* one album: favourite it from its song list */
+        }
         for(int i=0;i<n;i++) g_first[i]=first_letter(g_buf[i]->title);
         g_count=n; fill_start(n);
         if(g_view==VIEW_SONGS) az_show(1);
@@ -868,6 +959,18 @@ static void library_reload_read(void){
         if(n<=0){ empty_label(tr("No Favourites yet")); return; }
         add_play_header(0);
         for(int i=0;i<n;i++) g_first[i]=first_letter(g_favs[i].title);
+        g_count=n; fill_start(n); az_show(1);
+    } else if(g_view==VIEW_FAV_ALBUMS){
+        int need = mdb_album_fav_list(NULL, NULL, 0);      /* full count of favourite albums still in the library */
+        if(need < 0){ empty_label(tr("Library busy - try again")); return; }
+        if(need == 0){ empty_label(tr("No favourite albums yet")); return; }
+        lib_ensure_afav_cap(need);
+        lib_ensure_first_cap(need);
+        if(g_afav_cap < need || g_first_cap < need){ empty_label(tr("Out of memory")); return; }
+        int n = mdb_album_fav_list(g_afav, g_afav_ct, need);
+        if(n <= 0){ empty_label(tr("No favourite albums yet")); return; }
+        g_afav_n = n;
+        for(int i=0;i<n;i++) g_first[i]=first_letter(g_afav[i].album);
         g_count=n; fill_start(n); az_show(1);
     } else if(g_view==VIEW_MOSTPLAYED || g_view==VIEW_RECENT){
         int need = mdb_stats_count(g_view==VIEW_RECENT);
@@ -1032,7 +1135,7 @@ static int place_plan(const lib_ctx_t *was, const lib_ctx_t *now, lib_place_t *o
 static void library_reload(void){
     static int view=VIEW_MENU, kind, level, from, deep;
     static char drill[MDB_STR], album[MDB_STR];
-    int needs_db=g_view==VIEW_GROUP || g_view==VIEW_FAVS || g_view==VIEW_PLAYLISTS ||
+    int needs_db=g_view==VIEW_GROUP || g_view==VIEW_FAVS || g_view==VIEW_FAV_ALBUMS || g_view==VIEW_PLAYLISTS ||
                  g_view==VIEW_MOSTPLAYED || g_view==VIEW_RECENT;
     if(needs_db && !mdb_ui_read_begin()){
         /* Old row callbacks must keep the context of the rows still on screen. */
@@ -1074,13 +1177,13 @@ void library_enter(void){
     if(!g_jump_rest) g_jump_idx = -1;       /* a return must keep a restore waiting on the streamed fill */
     if(g_reset_top){
         g_reset_top = 0;
-        g_view = VIEW_MENU; g_drill_kind = 0; g_scope_lvl = 0; g_scope_from_albums = 0; g_deeplink = 0;
+        g_view = VIEW_MENU; g_drill_kind = 0; g_scope_lvl = 0; g_scope_from_albums = 0; g_deeplink = 0; g_back_view = 0;
         g_drill[0] = 0; g_scope_album[0] = 0;
         place_forget();                      /* a fresh start: no level remembers where it was */
         if(g_list) library_reload();         /* the menu needs no database read; it stops any fill, scrolls to the top */
         return;
     }
-    if(g_view == VIEW_GROUP || g_view == VIEW_PLAYLISTS || g_view == VIEW_FAVS ||
+    if(g_view == VIEW_GROUP || g_view == VIEW_PLAYLISTS || g_view == VIEW_FAVS || g_view == VIEW_FAV_ALBUMS ||
        g_view == VIEW_MOSTPLAYED || g_view == VIEW_RECENT) library_refresh();
     else {
         /* The rows are kept, so the list stays where it was left (Songs -> Now Playing -> Back); a fresh start from Home
@@ -1112,10 +1215,10 @@ int library_drill_context(int *list_type, char *name, int cap){
 
 /* deep-link from the Now Playing 3-dot menu: jump straight to an album/artist */
 void library_open_album(const char *name){
-    g_reset_top=0; g_view=VIEW_GROUP; g_drill_kind=1; g_scope_lvl=0; g_scope_from_albums=0; g_deeplink=1; snprintf(g_drill, MDB_STR, "%s", name); place_forget(); library_reload();
+    g_reset_top=0; g_back_view=0; g_view=VIEW_GROUP; g_drill_kind=1; g_scope_lvl=0; g_scope_from_albums=0; g_deeplink=1; snprintf(g_drill, MDB_STR, "%s", name); place_forget(); library_reload();
 }
 void library_open_artist(const char *name){
-    g_reset_top=0; g_view=VIEW_GROUP; g_drill_kind=2; g_scope_lvl=0; g_scope_from_albums=0; g_deeplink=1; snprintf(g_drill, MDB_STR, "%s", name); place_forget(); library_reload();
+    g_reset_top=0; g_back_view=0; g_view=VIEW_GROUP; g_drill_kind=2; g_scope_lvl=0; g_scope_from_albums=0; g_deeplink=1; snprintf(g_drill, MDB_STR, "%s", name); place_forget(); library_reload();
 }
 
 /* ---- rim-scroll alphabet hint: a big centred letter shown while flying through
@@ -1134,7 +1237,7 @@ void library_scroll_letter_tick(void){
      * MostPlayed/Recent/History (and Menu/Playlists) never populate g_first, so reading it there
      * showed stale letters from a prior view. Allowlist, so any new view defaults to no hint. */
     if(!(g_view==VIEW_SONGS || g_view==VIEW_GROUP || g_view==VIEW_ALBUMS ||
-         g_view==VIEW_ARTISTS || g_view==VIEW_GENRES || g_view==VIEW_FAVS)) return;
+         g_view==VIEW_ARTISTS || g_view==VIEW_GENRES || g_view==VIEW_FAVS || g_view==VIEW_FAV_ALBUMS)) return;
     int pitch = ROW_H + 4;
     int idx = (lv_obj_get_scroll_y(g_list) - g_hdr_extra_px)/pitch - g_has_header;
     if(idx < 0) idx = 0; else if(idx >= g_count) idx = g_count - 1;
@@ -1179,6 +1282,14 @@ static void lib_ensure_fav_cap(int need){
         mdb_song_t *f = realloc(g_favs, (size_t)need * sizeof *f);
         if(f){ g_favs = f; g_fav_cap = need; }
     }
+}
+static void lib_ensure_afav_cap(int need){
+    if(need <= g_afav_cap) return;
+    mdb_album_key_t *k = malloc((size_t)need * sizeof *k);
+    int *c = malloc((size_t)need * sizeof *c);
+    if(!k || !c){ free(k); free(c); return; }
+    free(g_afav); free(g_afav_ct);
+    g_afav = k; g_afav_ct = c; g_afav_cap = need;
 }
 
 void library_create(lv_obj_t *root){
